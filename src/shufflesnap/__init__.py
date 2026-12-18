@@ -1,6 +1,9 @@
 """ShuffleSnap: point-to-grid assignment by strided windowed exact reassignment."""
 
-from . import _core
+from . import _omp
+
+with _omp.short_spin():  # the OpenMP runtime reads its settings when the compiled module loads it
+    from . import _core
 from .api import (
     PRESETS,
     TRACE_COLUMNS,

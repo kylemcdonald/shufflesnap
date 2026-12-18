@@ -37,8 +37,21 @@ _lock = threading.RLock()
 _lib = _ctx = _why = None
 
 
+def _open():
+    """The library, with a short spin for the idle threads of its OpenMP runtime (libgomp reads the variable once,
+    when it is loaded).  The runtime's default, milliseconds, stalls every parallel loop when other programs are
+    using some of the cores.  A setting of the user's is left alone."""
+    if APPLE or "GOMP_SPINCOUNT" in os.environ or "OMP_WAIT_POLICY" in os.environ:
+        return C.CDLL(_LIB)
+    os.environ["GOMP_SPINCOUNT"] = "1000"
+    try:
+        return C.CDLL(_LIB)
+    finally:
+        os.environ.pop("GOMP_SPINCOUNT", None)
+
+
 def _load():
-    lib = C.CDLL(_LIB)
+    lib = _open()
     lib.ssgpu_create.restype = C.c_void_p
     lib.ssgpu_create.argtypes = [C.c_char_p, C.c_int]
     lib.ssgpu_release.restype = None

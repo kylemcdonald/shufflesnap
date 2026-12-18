@@ -24,8 +24,16 @@
   `Result.config["exact_info"]`.
 - On one thread and from the same start, the exact phase takes about as long as before on most data; it is 4 times
   faster on two clusters with 90/10 mass and twice as slow on heavy tails.
-- `shufflesnap-gpu` 0.7.0 is the same engine as 0.6.0: the two packages share a version number, and
-  `shufflesnap[gpu]` asks for the matching one.
+- Linux: solves no longer stall when other programs are using some of the cores. The idle threads of the OpenMP
+  runtime in the wheels spun for milliseconds after every loop and competed with the working ones: with six
+  cores of a 24-thread machine busy elsewhere, 0.6.0 took 0.59 s for 5,000 points and 0.92 s for 100,000 with the
+  `fast` preset, and now takes 13 ms and 98 ms. On an idle machine the times are the same, except that a few small
+  solves with many phases are slower (1,000 points with `quality`: about 40 ms instead of 11 ms). Both packages now
+  load their runtime with `GOMP_SPINCOUNT=1000`; set `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` yourself to choose
+  another policy. The variable is set only while the runtime loads, so other libraries and child processes do not
+  see it.
+- `shufflesnap-gpu` 0.7.0 has the same engine as 0.6.0, with that change to how it loads. The two packages share
+  a version number, and `shufflesnap[gpu]` asks for the matching one.
 
 ## 0.6.0 (2026-12-15)
 

@@ -257,6 +257,13 @@ mask whose only usable columns are 0 and 9, stride 2 separates them and an 8-wid
 stride-1 window never holds both, so a swapped pair stays swapped under `balanced`
 (`quality`'s 12-wide windows repair this example, not the general problem).
 
+On Linux the threads come from GCC's OpenMP runtime. The package loads it with
+`GOMP_SPINCOUNT=1000`, so that idle threads sleep after tens of microseconds: with the
+runtime's default they spin for milliseconds, and every solve stalls when other programs
+are using some of the cores. Set `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` before importing
+the package to choose another policy. An exact solve with many identical points (16
+sites holding a million points) is not certified within ten minutes.
+
 ## Reference implementation
 
 `shufflesnap.reference.snap(points, mask, w=8, ratio=2**0.5, seed=0)` is a serial
