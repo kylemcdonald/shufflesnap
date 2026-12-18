@@ -280,7 +280,7 @@ class _Points:
 Result.points = _Points()  # after @dataclass, which would take it for a default value
 
 
-def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normalize: str = "bbox", init="random",
+def assign(points, grid: Grid | None = None, *, preset: str | None = None, normalize: str = "bbox", init="random",
            seed: int = 0, window: int | None = None, schedule=None, ratio: float | None = None, start_stride=None,
            rounds_per_stride: int = 1,
            final_rounds=None, offsets=None, time_budget=None, threads: int = 0, skip_clean: bool = True,
@@ -295,10 +295,12 @@ def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normal
     grid : Grid, optional
         Target cells.  Defaults to ``Grid.for_count(N)`` (near-square, exactly N cells).
         With more cells than points the solver also chooses which cells stay empty.
-    preset : {"balanced", "fast", "quality"}
+    preset : {"balanced", "fast", "quality"}, optional
         Bundle of ``window``/``schedule``/``ratio`` (see ``PRESETS``); explicit arguments
         override it.  All three use stride ratio sqrt 2, with 5x5 (``"fast"``), 8x8
-        (``"balanced"``, the default) and 12x12 (``"quality"``) windows.
+        (``"balanced"``) and 12x12 (``"quality"``) windows.  The default is ``"balanced"``,
+        except with ``exact=True`` on a GPU, where it is ``"quality"``: the better start
+        costs milliseconds there and the exact phase is up to 2.5 times faster from it.
     normalize : {"bbox", "fit", "none"}
         How points are mapped into the grid frame (see :func:`normalize_points`).
     init : {"random", "bisect", "rowsort"} or array
@@ -314,17 +316,19 @@ def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normal
         start itself.  Negative or NaN budgets are rejected.  With ``exact=True`` it
         bounds only the ShuffleSnap phase; use ``exact_time_limit`` for the exact phase.
     threads : int
-        Worker threads for the window solves (0 = all, or $OMP_NUM_THREADS).  Results do not
-        depend on the thread count.
+        Worker threads (0 = all, or $OMP_NUM_THREADS).  The ShuffleSnap result does not
+        depend on the thread count; see ``exact`` for the exact phase.
     snapshots : bool
         Keep a copy of the assignment after every stage (for figures).
     exact : bool
         After ShuffleSnap, solve the assignment exactly with
         :func:`shufflesnap.exact.solve_certified`, started from the ShuffleSnap result,
-        and fill in ``Result.lower_bound``/``gap``/``certified``.  The exact phase runs
-        on one thread (apart from its pricing pass): about 1 to 2 s for 100k points and
-        20 to 60 s for 1M on typical embeddings, much longer for inputs with many
-        identical points.
+        and fill in ``Result.lower_bound``/``gap``/``certified``.  The exact phase uses
+        ``threads`` threads: about 0.2 to 1 s for 100k points and 3 to 30 s for 1M, much
+        longer for inputs with many identical points.  With more than one thread it does
+        not return the same assignment on every run (the threads' bids interleave
+        differently); every run is certified to within 1e-9 of the optimal cost, and
+        ``threads=1`` is reproducible.
     exact_time_limit : float, optional
         Seconds after which the exact phase stops and returns its last complete
         assignment (the ShuffleSnap result if it has none yet) with a valid lower
@@ -342,15 +346,11 @@ def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normal
     if device not in ("cpu", "gpu", "auto"):
         raise ValueError("device must be 'cpu', 'gpu' or 'auto'")
     t_start = time.perf_counter()
-    if preset not in PRESETS:
+    if preset is not None and preset not in PRESETS:
         raise ValueError(f"preset must be one of {sorted(PRESETS)}")
     time_budget = _check_budget(time_budget)
     exact_time_limit = _check_budget(exact_time_limit)
-    cfg = PRESETS[preset]
-    window = cfg["window"] if window is None else int(window)
-    if schedule is None:
-        schedule = cfg["schedule"]
-    ratio = cfg["ratio"] if ratio is None else float(ratio)
+    asked = dict(window=window, schedule=schedule, ratio=ratio)
     if normalize not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     if not isinstance(points, np.ndarray) and (hasattr(points, "__cuda_array_interface__") or getattr(points, "is_cuda", False)):
@@ -365,19 +365,32 @@ def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normal
         grid = Grid.for_count(N)
     if N > grid.n_cells:
         raise ValueError(f"{N} points do not fit into {grid.n_cells} cells")
-    stages = build_schedule(grid.width, grid.height, window, schedule, start_stride, rounds_per_stride, final_rounds,
-                            ratio)
+
+    def resolve(name):
+        cfg = PRESETS[name]
+        w = cfg["window"] if asked["window"] is None else int(asked["window"])
+        sch = cfg["schedule"] if asked["schedule"] is None else asked["schedule"]
+        r = cfg["ratio"] if asked["ratio"] is None else float(asked["ratio"])
+        return w, sch, r, build_schedule(grid.width, grid.height, w, sch, start_stride, rounds_per_stride,
+                                         final_rounds, r)
+
+    # Without a preset: "balanced", or "quality" if that start can come from the GPU and an exact solve follows.
+    auto = preset is None
     gpu = gpu_info = None
-    if device != "cpu":
-        why_not = _gpu.unsupported(N, window, time_budget, snapshots, solver, tol_rel, stages)
-        if why_not is None:
-            try:
-                gpu = _gpu.load()
-            except (ImportError, RuntimeError):
-                if device == "gpu":
-                    raise
-        elif device == "gpu":
-            raise ValueError(f"not available on the GPU: {why_not}")
+    for preset in (["quality", "balanced"] if auto and exact and device != "cpu" else ["balanced"] if auto else [preset]):
+        window, schedule, ratio, stages = resolve(preset)
+        if device != "cpu":
+            why_not = _gpu.unsupported(N, window, time_budget, snapshots, solver, tol_rel, stages)
+            if why_not is None:
+                try:
+                    gpu = _gpu.load()
+                except (ImportError, RuntimeError):
+                    if device == "gpu":
+                        raise
+            elif device == "gpu":
+                raise ValueError(f"not available on the GPU: {why_not}")
+        if gpu is not None:
+            break
     snaps = []
     if gpu is not None:  # the engine normalizes the points, draws the random start and sums the cost
         Pn = partial(_normalize_later, P, grid, normalize, _sample(P))
@@ -397,6 +410,9 @@ def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normal
                 raise
             warnings.warn(f"using the CPU: {e}", RuntimeWarning, stacklevel=2)
             gpu = None
+            if auto:
+                preset = "balanced"
+                window, schedule, ratio, stages = resolve(preset)
     if gpu is None:
         Pn = normalize_points(P, grid, normalize)
         t_norm = time.perf_counter()
@@ -438,7 +454,7 @@ def assign(points, grid: Grid | None = None, *, preset: str = "balanced", normal
         from . import exact as _exact
 
         ex = _exact.solve_certified(Pn, grid, pos, threads=threads, time_limit=exact_time_limit)
-        exact_info = dict(shufflesnap_cost=cost, rounds=ex["rounds"], tolerance=ex["tolerance"])
+        exact_info = dict(shufflesnap_cost=cost, rounds=ex["rounds"], early=ex["early"], tolerance=ex["tolerance"])
         if ex["cost"] <= cost:  # guard against integer cost scaling ever making it worse
             pos, cost = ex["cell"], ex["cost"]
         lower_bound = ex["lower_bound"]

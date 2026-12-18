@@ -131,6 +131,23 @@ def test_exact_after_gpu():
 
 
 @needs_gpu
+def test_default_preset_for_an_exact_solve_on_the_gpu():
+    # the better start costs nothing there; everywhere else the default stays "balanced"
+    assert ss.assign(P, exact=True).config["preset"] == "quality"
+    assert ss.assign(P, exact=True, preset="fast").config["preset"] == "fast"
+    assert ss.assign(P).config["preset"] == "balanced"
+    assert ss.assign(P, exact=True, time_budget=10.0).config["preset"] == "balanced"  # a budget needs the CPU
+
+
+@pytest.mark.parametrize("why", ["no_package", "no_device"])
+def test_default_preset_without_a_gpu(why, request):
+    request.getfixturevalue(why)
+    for kw in (dict(), dict(exact=True), dict(exact=True, device="cpu")):
+        r = ss.assign(P, **kw)
+        assert r.config["preset"] == "balanced" and r.config["device"] == "cpu" and r.config["window"] == 8
+
+
+@needs_gpu
 @pytest.mark.parametrize("mode", ["bbox", "fit", "none"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32])
 def test_points_are_normalized_later(mode, dtype):
