@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-18)
 
 - The exact phase (`assign(exact=True)`, `exact.solve_certified`) uses all threads. On 24 threads, 100k uniform
   points take 0.44 s instead of 0.68 s, 1M take 4.9 s instead of 19 s and 10M take 82 s instead of 415 s; with the
@@ -24,6 +24,8 @@
   `Result.config["exact_info"]`.
 - On one thread and from the same start, the exact phase takes about as long as before on most data; it is 4 times
   faster on two clusters with 90/10 mass and twice as slow on heavy tails.
+- `shufflesnap-gpu` 0.7.0 is the same engine as 0.6.0: the two packages share a version number, and
+  `shufflesnap[gpu]` asks for the matching one.
 
 ## 0.6.0 (2026-12-15)
 

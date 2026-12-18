@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shufflesnap-gpu"
-version = "0.6.0"
+version = "0.7.0"
 description = "GPU engine (NVIDIA and Apple silicon) for ShuffleSnap (point-to-grid assignment), and batched small 2D assignment problems"
 readme = "README.md"
 requires-python = ">=3.9"

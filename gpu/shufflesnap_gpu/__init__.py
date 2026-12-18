@@ -5,7 +5,7 @@ from ._native import release
 from .api import PRESETS, WINDOWS, Grid, Result, assign, build_schedule, default_offsets
 from .lap import solve_lap
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 def available() -> bool:
