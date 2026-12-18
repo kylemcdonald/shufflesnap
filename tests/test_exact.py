@@ -227,17 +227,105 @@ def test_time_limit_returns_a_valid_assignment_and_bound():
     assert not ex["certified"]
 
 
-def test_result_does_not_depend_on_threads():
+def test_one_thread_is_reproducible_and_more_threads_agree_within_the_tolerance():
+    # with several threads the bids interleave differently on every run: the assignment may differ,
+    # the certificate may not
     rng = np.random.default_rng(9)
     n = 2000
     P = _clusters(rng, n)
     g = ss.Grid.for_count(n + 100, partial="free")
     res = ss.assign(P, g, seed=0)
     a = exact.solve_certified(res.points, g, res.cell, threads=1)
-    b = exact.solve_certified(res.points, g, res.cell, threads=4)
-    assert np.array_equal(a["cell"], b["cell"])
-    assert a["lower_bound"] == b["lower_bound"]
-    assert len(a["rounds"]) > 1  # the pricing pass, which is the threaded part, did add arcs
+    b = exact.solve_certified(res.points, g, res.cell, threads=1)
+    assert np.array_equal(a["cell"], b["cell"]) and a["lower_bound"] == b["lower_bound"]
+    opt = _optimum(res.points, g)
+    for threads in (2, 4, 8):
+        c = exact.solve_certified(res.points, g, res.cell, threads=threads)
+        ss.validate_assignment(c["cell"], n, g)
+        assert c["certified"] and a["certified"]
+        assert abs(c["cost"] - a["cost"]) <= a["tolerance"] + c["tolerance"]
+        assert np.isclose(c["cost"], opt, rtol=1e-9)
+
+
+@pytest.mark.parametrize("surplus", [0, 1, 700])
+@pytest.mark.parametrize("threads", [1, 8])
+def test_many_chains_at_once(surplus, threads):
+    # large enough that every phase starts with thousands of chains; with surplus cells the points
+    # that want a cell held by a dummy go through the pass on one thread
+    rng = np.random.default_rng(21 + surplus)
+    n = 20000
+    P = _clusters(rng, n, k=12, spread=1.0)
+    g = ss.Grid.for_count(n + surplus, partial="free") if surplus else ss.Grid.for_count(n)
+    res = ss.assign(P, g, seed=0, preset="fast", threads=threads)
+    v0 = exact.displacement_potential(res.points, g, res.cell)
+    a = _core.Auction(res.points, g.index, g.centers, res.cell, v0, 1.0, 1.0, 12, 2, threads)
+    eps = 1e-6
+    assert a.run(a.max_slack() / 5, eps)
+    cell, v = a.cell(), a.potentials()
+    ss.validate_assignment(cell, n, g)
+    assert a.max_slack() <= eps * (1 + 1e-6)
+    assert (v <= v0 + 1e-12).all()
+    if surplus:
+        empty = np.setdiff1d(np.arange(g.n_cells), cell)
+        assert v.max() - v[empty].min() <= eps * (1 + 1e-6)
+    ex = exact.solve_certified(res.points, g, res.cell, threads=threads)
+    ss.validate_assignment(ex["cell"], n, g)
+    assert ex["certified"]
+    assert ex["cost"] == pytest.approx(ss.assignment_cost(res.points, g, ex["cell"]))
+    assert ex["lower_bound"] <= ex["cost"] <= res.cost
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+@pytest.mark.parametrize("early_phases", [0, 2, 6, 99])
+def test_order_and_early_pricing_only_change_the_time(reorder, early_phases):
+    rng = np.random.default_rng(17)
+    n = 1500
+    P = _clusters(rng, n)
+    g = ss.Grid.for_count(n + 37, partial="free")
+    res = ss.assign(P, g, seed=0, preset="fast")
+    ex = exact.solve_certified(res.points, g, res.cell, reorder=reorder, early_phases=early_phases, threads=2)
+    ss.validate_assignment(ex["cell"], n, g)
+    assert ex["certified"]
+    assert np.isclose(ex["cost"], _optimum(res.points, g), rtol=1e-9)
+    assert ex["cost"] == pytest.approx(ss.assignment_cost(res.points, g, ex["cell"]))
+    assert len(ex["early"]) <= early_phases
+    assert all(e["eps"] > 0 and e["violations"] >= 0 for e in ex["early"])
+
+
+@pytest.mark.parametrize("limit", [1e-5, 1e-3, 1e-2, 5e-2])
+def test_time_limit_with_threads(limit):
+    # wherever the threads are stopped, what comes back is a complete assignment with a valid bound
+    rng = np.random.default_rng(31)
+    n = 30000
+    P = _clusters(rng, n, k=20)
+    g = ss.Grid.for_count(n)
+    res = ss.assign(P, g, seed=0, preset="fast")
+    ex = exact.solve_certified(res.points, g, res.cell, time_limit=limit, threads=8)
+    ss.validate_assignment(ex["cell"], n, g)
+    assert ex["cost"] == pytest.approx(ss.assignment_cost(res.points, g, ex["cell"]))
+    assert ex["cost"] <= res.cost * (1 + 1e-12)
+    assert 0 <= ex["lower_bound"] <= ex["cost"]
+
+
+def test_hilbert_order():
+    rng = np.random.default_rng(3)
+    lattice = np.stack(np.meshgrid(np.arange(32), np.arange(32)), axis=-1).reshape(-1, 2).astype(np.int32)
+    order = _core.hilbert_order(lattice)
+    assert sorted(order.tolist()) == list(range(len(lattice)))
+    assert (np.abs(np.diff(lattice[order], axis=0)).sum(1) == 1).all()  # a walk between lattice neighbours
+    for shape in ((1, 1), (5, 300), (300, 5), (1, 100000), (70001, 2)):  # the last ones need more than 16 bits
+        n = int(rng.integers(1, 3000))
+        xy = np.stack([rng.integers(0, shape[0], n), rng.integers(0, shape[1], n)], axis=1).astype(np.int32)
+        for threads in (1, 3):
+            order = _core.hilbert_order(xy, threads)
+            assert sorted(order.tolist()) == list(range(n))
+            assert np.array_equal(order, _core.hilbert_order(xy, 1))
+        # equal positions keep their order
+        same = np.zeros((50, 2), dtype=np.int32)
+        assert np.array_equal(_core.hilbert_order(same), np.arange(50))
+    assert len(_core.hilbert_order(np.zeros((0, 2), dtype=np.int32))) == 0
+    with pytest.raises(ValueError):
+        _core.hilbert_order(np.array([[0, -1]], dtype=np.int32))
 
 
 def test_displacement_potential_integrates_a_gradient_field():

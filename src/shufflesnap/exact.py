@@ -14,7 +14,11 @@ Then
 
 1. an epsilon-scaling auction on the candidate arcs (compiled, in real arithmetic) ends
    with an assignment and cell potentials ``v`` that are within ``M * eps`` of optimal on
-   those arcs;
+   those arcs.  The points bid on all threads: each thread follows a chain of displaced
+   points, and they are stored along a Hilbert curve through their starting cells so that
+   the points and cells one thread works on are close in memory.  After each of the first
+   few (coarse) values of eps, a pricing pass adds the arcs that are missing, while the
+   auction can still absorb them cheaply;
 2. a global pricing pass over *all* usable cells computes the Lagrangian lower bound
    ``LB(v) = sum_i min_j (c_ij - v_j) + sum_j v_j - (M - N) max_j v_j`` and every arc
    whose reduced cost undercuts the point's current cell.  The minimum is exact: a branch
@@ -42,6 +46,10 @@ __all__ = ["solve_certified", "lower_bound", "displacement_potential", "solve_de
 
 # The auction divides eps by this factor between phases.
 _ALPHA = 5.0
+# Missing arcs are looked for after each of this many phases (the coarse ones).  Arcs found
+# later are far from the eps of their phase and start long bidding wars; those are left for
+# the augmenting paths.
+_EARLY_PHASES = 6
 
 
 def lower_bound(P: np.ndarray, grid: Grid, v: np.ndarray, cell: np.ndarray, eps: float = 0.0, max_viol: int = 0,
@@ -127,7 +135,8 @@ def _neighborhood_arcs(grid: Grid, rows: np.ndarray, cells: np.ndarray, radius: 
 
 def solve_certified(P: np.ndarray, grid: Grid, cell0: np.ndarray, k: int = 12, radius: int = 2, max_viol: int = 8,
                     max_rounds: int = 200, rel_gap: float = 1e-9, threads: int = 0, block: int = 8,
-                    verbose: bool = False, time_limit: float | None = None, expand: int = 1) -> dict:
+                    verbose: bool = False, time_limit: float | None = None, expand: int = 1,
+                    early_phases: int = _EARLY_PHASES, reorder: bool = True) -> dict:
     """Exact assignment of normalized points ``P`` to ``grid`` with an optimality certificate.
 
     ``cell0`` is any feasible starting assignment.  It seeds the candidate arcs (the
@@ -135,21 +144,41 @@ def solve_certified(P: np.ndarray, grid: Grid, cell0: np.ndarray, k: int = 12, r
     nearest to the point) and the starting potentials, so the closer it is to optimal the
     less work is left; a ShuffleSnap result is the intended start.  After each pricing
     pass, the violating arcs are added together with the ``expand``-radius lattice
-    neighbourhood of every violating point's best-priced cell.  The auction and the
-    augmenting paths run on one thread; ``threads`` applies to the pricing pass, whose
-    quadtree has leaves of ``block`` x ``block`` lattice positions.
+    neighbourhood of every violating point's best-priced cell.
+
+    ``threads`` (0 = all) applies to the auction and to the pricing passes, whose quadtree
+    has leaves of ``block`` x ``block`` lattice positions; the augmenting paths run on one
+    thread.  With more than one thread the bids of different threads interleave
+    differently on every run, so two runs can return different assignments.  Both are
+    certified to the same tolerance, and their costs differ by at most that; ``threads=1``
+    gives the same assignment every time.  ``early_phases`` is the number of auction phases
+    that are followed by a pricing pass (0: price only at the end), and ``reorder=False``
+    keeps the points in their given order in memory instead of sorting them along a
+    Hilbert curve; both only change the running time.
 
     Returns a dict with ``cell``, ``cost``, ``lower_bound``, ``gap`` (= cost - bound),
     ``certified`` (gap <= ``tolerance``, which is ``rel_gap * cost`` unless the rounding
-    error of the bound is larger), per-round statistics (``rounds``) and ``time_s``.  If
-    ``time_limit`` (seconds) runs out, the last complete assignment is returned with its
-    bound, or ``cell0`` if no round finished.
+    error of the bound is larger), per-round statistics (``rounds``), the pricing passes
+    between the first auction phases (``early``: eps, arcs found and seconds for each) and
+    ``time_s``.  If ``time_limit`` (seconds) runs out, the last complete assignment is
+    returned with its bound, or ``cell0`` if no round finished.
     """
     t0 = time.perf_counter()
     P = np.ascontiguousarray(P, dtype=np.float64)
     C = grid.centers
     N, M = len(P), grid.n_cells
     cell0 = np.ascontiguousarray(cell0, dtype=np.int32)
+    perm = None
+    if reorder and N > 1:
+        perm = _core.hilbert_order(np.ascontiguousarray(grid.lattice[cell0]), int(threads))
+        P, cell0 = np.ascontiguousarray(P[perm]), np.ascontiguousarray(cell0[perm])
+
+    def unsorted(cell):
+        if perm is None:
+            return cell.copy()
+        out = np.empty_like(cell)
+        out[perm] = cell
+        return out
 
     def left():
         return -1.0 if time_limit is None else max(time_limit - (time.perf_counter() - t0), 0.0)
@@ -174,12 +203,37 @@ def solve_certified(P: np.ndarray, grid: Grid, cell0: np.ndarray, k: int = 12, r
         lb = max(float(u.sum() + v.sum() - surplus), 0.0)  # squared distances are not negative
         return vi, vj, lb, _rounding(u, v, surplus)
 
+    def add_violating(vi, vj):
+        add_r, add_c = vi.astype(np.int64), vj.astype(np.int64)
+        if expand > 0:
+            # also offer each violating point the neighbourhood of its best-priced cell
+            vp = np.unique(add_r)
+            er, ec = _neighborhood_arcs(grid, vp, arg[vp], expand)
+            add_r = np.concatenate([add_r, er])
+            add_c = np.concatenate([add_c, ec])
+        auction.add_arcs(add_r.astype(np.int32), add_c.astype(np.int32))
+
     eps_final = eps_for(cost0, v0)
     stats = []
+    early = []
     result = None
     if cost0 > 0.0:
         step, tr, bids, paths, pops = "auction", time.perf_counter(), auction.bids, auction.paths, auction.pops
-        ok = auction.run(max(auction.max_slack() / _ALPHA, eps_final), eps_final, _ALPHA, left())
+        eps = max(auction.max_slack() / _ALPHA, eps_final)
+        ok = True
+        while eps > eps_final and len(early) < early_phases:
+            ok = auction.run(eps, eps, _ALPHA, left())
+            if not ok:
+                break
+            tp = time.perf_counter()
+            vi, vj, _, _ = price(auction.take_dirty(), auction.cell(), auction.potentials(), eps)
+            if len(vi):
+                add_violating(vi, vj)
+            early.append(dict(eps=eps, violations=int(len(vi)), t=time.perf_counter() - tp))
+            eps = max(eps / _ALPHA, eps_final)
+            if len(early) >= 2 and early[-1]["violations"] == 0 and early[-2]["violations"] == 0:
+                break  # the candidate arcs are enough
+        ok = ok and auction.run(eps, eps_final, _ALPHA, left())
         for rnd in range(max_rounds):
             if not ok:
                 break  # out of time
@@ -208,19 +262,13 @@ def solve_certified(P: np.ndarray, grid: Grid, cell0: np.ndarray, k: int = 12, r
             stats.append(st)
             if verbose:
                 print(st, flush=True)
-            result = dict(cell=cell, cost=cost, lower_bound=lb, gap=gap, certified=bool(gap <= tol), tolerance=tol)
+            result = dict(cell=unsorted(cell), cost=cost, lower_bound=lb, gap=gap, certified=bool(gap <= tol),
+                          tolerance=tol)
             if gap <= tol or (time_limit is not None and left() <= 0.0):
                 break
             tr, bids, paths, pops = time.perf_counter(), auction.bids, auction.paths, auction.pops
             if len(vi):
-                add_r, add_c = vi.astype(np.int64), vj.astype(np.int64)
-                if expand > 0:
-                    # also offer each violating point the neighbourhood of its best-priced cell
-                    vp = np.unique(add_r)
-                    er, ec = _neighborhood_arcs(grid, vp, arg[vp], expand)
-                    add_r = np.concatenate([add_r, er])
-                    add_c = np.concatenate([add_c, ec])
-                auction.add_arcs(add_r.astype(np.int32), add_c.astype(np.int32))
+                add_violating(vi, vj)
                 step, ok = "repair", auction.repair(eps_final, left())
             else:
                 # No arc violates, so what is left of the gap is eps: the start was far from the
@@ -236,9 +284,10 @@ def solve_certified(P: np.ndarray, grid: Grid, cell0: np.ndarray, k: int = 12, r
         _, _, lb, fp = price(np.arange(N, dtype=np.int32), cell0, v, 0.0)
         lb = min(lb, cost0)
         tol = max(rel_gap * cost0, fp)
-        result = dict(cell=cell0.copy(), cost=cost0, lower_bound=lb, gap=cost0 - lb, certified=bool(cost0 - lb <= tol),
-                      tolerance=tol)
+        result = dict(cell=unsorted(cell0), cost=cost0, lower_bound=lb, gap=cost0 - lb,
+                      certified=bool(cost0 - lb <= tol), tolerance=tol)
     result["rounds"] = stats
+    result["early"] = early
     result["time_s"] = time.perf_counter() - t0
     return result
 

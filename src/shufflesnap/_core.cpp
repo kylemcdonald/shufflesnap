@@ -26,6 +26,7 @@
 
 #include "_auction.hpp"
 #include "_dual.hpp"
+#include "_hilbert.hpp"
 #include "_lap.hpp"
 #include "_parallel.hpp"
 
@@ -634,6 +635,7 @@ static void auction_init(AuctionHandle* self, CArr2<double> P, CArr2<int32_t> gr
     a.M = pb.M;
     a.P = pb.P;
     a.C = pb.C;
+    a.threads = h.threads;
     const int nthreads = h.threads;
     {
         nb::gil_scoped_release release;
@@ -679,6 +681,21 @@ static int64_t auction_add_arcs(AuctionHandle& h, CArr1<int32_t> vi, CArr1<int32
     return h.a.add_arcs(vi.data(), vj.data(), (int64_t)vi.shape(0));
 }
 
+// Order of the lattice positions xy (K x 2, non-negative) along a Hilbert curve, see _hilbert.hpp.
+static nb::ndarray<nb::numpy, int32_t, nb::ndim<1>> hilbert_order_py(CArr2<int32_t> xy, int threads) {
+    if (xy.shape(1) != 2) throw std::invalid_argument("xy must have shape (K, 2)");
+    const int64_t n = (int64_t)xy.shape(0);
+    const int32_t* p = xy.data();
+    for (int64_t i = 0; i < 2 * n; ++i)
+        if (p[i] < 0) throw std::invalid_argument("lattice positions must not be negative");
+    std::vector<int32_t> order;
+    {
+        nb::gil_scoped_release release;
+        order = hilbert_order(p, n, resolve_threads(threads));
+    }
+    return to_numpy(std::move(order));
+}
+
 }  // namespace shufflesnap
 
 NB_MODULE(_core, m) {
@@ -699,6 +716,7 @@ NB_MODULE(_core, m) {
           "max_viol"_a = 0, "block"_a = 8, "threads"_a = 0);
     m.def("dual_bound", &dual_bound, "P"_a, "grid"_a, "C"_a, "v"_a, "pos"_a, "eps"_a = 0.0, "max_viol"_a = 0,
           "block"_a = 8, "threads"_a = 0);
+    m.def("hilbert_order", &hilbert_order_py, "xy"_a, "threads"_a = 0);
     nb::class_<AuctionHandle>(m, "Auction")
         .def("__init__", &auction_init, "P"_a, "grid"_a, "C"_a, "cell0"_a, "v0"_a, "pitch_x"_a, "pitch_y"_a,
              "k"_a = 12, "radius"_a = 2, "threads"_a = 0)

@@ -16,6 +16,17 @@
 // is from its best candidate; it stays valid while x keeps its cell, because the other
 // cells only get less attractive.
 //
+// With more than one thread the points bid at the same time (bid_chains): each thread
+// takes an unassigned point and follows the chain of points that its bids displace, so a
+// chain is still a sequence of dependent bids but many chains advance at once.  A thread
+// reads potentials that others may be lowering, which can only make the other cells look
+// better than they are; its bid is committed under the cell's lock, and only if it still
+// undercuts the cell, so every committed bid leaves its point within eps of its best
+// candidate exactly as a bid in sequence does.  Which chain wins a contested cell depends
+// on timing: the result is certified the same way, but it is not the same assignment on
+// every run unless threads == 1.  The dummies never bid in parallel; a point whose best
+// cell a dummy holds waits for the next pass on one thread.
+//
 // After add_arcs() a few points have a better cell than their own.  Bidding is the wrong
 // tool there: a displaced point displaces the next, and the chain wanders until it finds
 // the one free cell, so nearly every point ends up bidding.  repair() instead gives each
@@ -32,12 +43,15 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -106,13 +120,40 @@ struct SparseAuction {
     std::vector<int32_t> pred;    // the point whose arc reached the cell, or HUB
     std::vector<uint8_t> done;    // popped with its final distance
     static constexpr int32_t HUB = -2;
+    // Bidding on several threads (see bid_chains):
+    int threads = 1;
+    std::unique_ptr<std::atomic<uint8_t>[]> lock_;  // one spin lock per cell (allocated on first use)
+    static constexpr int64_t PAR_MIN = 64;          // fewer unassigned persons than this bid on one thread
+    static constexpr int32_t WAIT = -2;             // bid_shared(): the point's best cell is held by a dummy
+
+    // A potential that another thread may be lowering is read and written as an atomic, so
+    // that a reader gets one of the values that were stored.
+    static_assert(sizeof(std::atomic<double>) == sizeof(double) && alignof(std::atomic<double>) == alignof(double),
+                  "std::atomic<double> must be a plain double");
+    static inline double load(const double& x) {
+        return reinterpret_cast<const std::atomic<double>&>(x).load(std::memory_order_relaxed);
+    }
+    static inline void store(double& x, double value) {
+        reinterpret_cast<std::atomic<double>&>(x).store(value, std::memory_order_relaxed);
+    }
+    inline void lock(int32_t j) {
+        for (int spins = 0; lock_[j].exchange(1, std::memory_order_acquire);)
+            if (++spins == 64) {  // the holder was probably descheduled
+                std::this_thread::yield();
+                spins = 0;
+            }
+    }
+    inline void unlock(int32_t j) { lock_[j].store(0, std::memory_order_release); }
 
     inline double cost(int64_t i, int64_t j) const {
         const double dx = P[2 * i] - C[2 * j], dy = P[2 * i + 1] - C[2 * j + 1];
         return dx * dx + dy * dy;
     }
 
-    inline double pot(int64_t j) const { return !dheld.empty() && dheld[j] ? std::min(v[j], level) : v[j]; }
+    inline double pot(int64_t j) const {
+        const double vj = load(v[j]);
+        return !dheld.empty() && dheld[j] ? std::min(vj, level) : vj;
+    }
 
     // Start from the assignment cell0 (the dummies take the cells it leaves empty) with
     // potentials v0.  start/adj must already hold the candidate arcs.
@@ -158,21 +199,29 @@ struct SparseAuction {
         }
     }
 
-    // Best and second-best reduced cost of point i over its candidates.
-    inline void scan(int64_t i, double& best, double& second, int32_t& arg) const {
+    // Best and second-best reduced cost of point i over its candidates, and the potential
+    // of the best cell as it was read.
+    inline void scan(int64_t i, double& best, double& second, int32_t& arg, double& arg_pot) const {
         best = second = INF;
         arg = -1;
+        arg_pot = 0.0;
         for (int64_t e = start[i]; e < start[i + 1]; ++e) {
             const int32_t j = adj[e];
-            const double r = cost(i, j) - pot(j);
+            const double p = pot(j);
+            const double r = cost(i, j) - p;
             if (r < best) {
                 second = best;
                 best = r;
                 arg = j;
+                arg_pot = p;
             } else if (r < second) {
                 second = r;
             }
         }
+    }
+    inline void scan(int64_t i, double& best, double& second, int32_t& arg) const {
+        double arg_pot;
+        scan(i, best, second, arg, arg_pot);
     }
 
     // An upper bound on how far person x is from its best candidate (exact for points).
@@ -265,33 +314,139 @@ struct SparseAuction {
         return prev;
     }
 
+    // One bid of point x while other threads bid too; returns the point it displaced, -1 if
+    // the cell was free, or WAIT (and does nothing) if the point's best cell is held by a
+    // dummy.  The bid is worked out from the potentials as they were read and is committed
+    // only if it still undercuts the cell; otherwise the point looks again.
+    inline int32_t bid_shared(int32_t x, double eps) {
+        for (;;) {
+            double best, second, base;
+            int32_t j1;
+            scan(x, best, second, j1, base);
+            if (!dheld.empty() && dheld[j1]) return WAIT;
+            double incr;
+            if (second < INF)
+                incr = second - best + eps;
+            else
+                incr = solo[x] = std::max(eps, 2.0 * solo[x]);  // a single candidate, see bid()
+            double nv = base - incr;
+            if (!(nv < base)) nv = std::nextafter(base, -INF);
+            lock(j1);
+            if (nv < load(v[j1])) {
+                store(v[j1], nv);
+                const int32_t prev = occ[j1];
+                occ[j1] = x;
+                pcell[x] = j1;
+                slack[x] = eps;
+                dirty[x] = 1;
+                if (prev >= 0) pcell[prev] = -1;
+                unlock(j1);
+                return prev;
+            }
+            unlock(j1);
+        }
+    }
+
+    // The unassigned points in `cur` bid on all threads, each thread following the chain of
+    // points that its bids displace until the chain ends at a free cell.  Left in `cur`:
+    // the dummies and the points whose best cell a dummy holds, for bid().  Returns false
+    // if the deadline passed; some points are then unassigned.
+    bool bid_chains(std::vector<int32_t>& cur, double eps, bool timed, std::chrono::steady_clock::time_point deadline) {
+        if (!lock_) lock_.reset(new std::atomic<uint8_t>[M]());
+        if (solo.empty()) solo.assign(N, 0.0);
+        const int team = team_size(threads, (int64_t)cur.size() / 16);
+        std::vector<std::vector<int32_t>> waiting(team);
+        std::vector<int64_t> made(team, 0);
+        std::atomic<bool> stop{false};
+        Chunks chunks((int64_t)cur.size(), 16);
+        run_team(team, [&](int t) {
+            int64_t n = 0;
+            for (int64_t a, end; !stop.load(std::memory_order_relaxed) && chunks.take(a, end);)
+                for (; a < end; ++a) {
+                    int32_t x = cur[a];
+                    if (x >= N) {
+                        waiting[t].push_back(x);
+                        continue;
+                    }
+                    while (x >= 0 && !stop.load(std::memory_order_relaxed)) {
+                        const int32_t prev = bid_shared(x, eps);
+                        if (prev == WAIT) {
+                            waiting[t].push_back(x);
+                            break;
+                        }
+                        x = prev;
+                        if ((++n & 4095) == 0 && timed && std::chrono::steady_clock::now() > deadline)
+                            stop.store(true, std::memory_order_relaxed);
+                    }
+                }
+            made[t] = n;
+        });
+        cur.clear();
+        for (int t = 0; t < team; ++t) {
+            cur.insert(cur.end(), waiting[t].begin(), waiting[t].end());
+            bids += made[t];
+        }
+        return !stop.load();
+    }
+
+    // The persons that have to bid at eps, in ascending order: the unassigned ones and
+    // those further than eps from their best candidate, which are taken off their cells.
+    void reopen(double eps, std::vector<int32_t>& cur) {
+        cur.clear();
+        const int team = team_size(threads, N / 4096);
+        std::vector<std::vector<int32_t>> part(team);
+        run_team(team, [&](int t) {  // points only: release() of a point touches nothing shared
+            std::vector<int32_t>& mine = part[t];
+            for (int64_t x = N * t / team, end = N * (t + 1) / team; x < end; ++x) {
+                if (pcell[x] < 0) {
+                    mine.push_back((int32_t)x);
+                } else if (slack[x] > eps) {
+                    const double s = true_slack(x);
+                    if (s > eps) {
+                        release(x);
+                        mine.push_back((int32_t)x);
+                    } else {
+                        slack[x] = s;
+                    }
+                }
+            }
+        });
+        for (int t = 0; t < team; ++t) cur.insert(cur.end(), part[t].begin(), part[t].end());
+        for (int64_t x = N; x < M; ++x) {
+            if (pcell[x] < 0) {
+                cur.push_back((int32_t)x);
+            } else if (slack[x] > eps) {
+                const double s = true_slack(x);
+                if (s > eps) {
+                    release(x);
+                    cur.push_back((int32_t)x);
+                } else {
+                    slack[x] = s;
+                }
+            }
+        }
+    }
+
     // Scaling phases at eps0, eps0 / alpha, ..., eps_final.  Returns false if `seconds`
     // (>= 0) ran out first; the state then stays valid but some persons are unassigned.
     bool run(double eps0, double eps_final, double alpha, double seconds) {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
         const bool timed = seconds >= 0.0;
-        auto expired = [&]() { return std::chrono::duration<double>(Clock::now() - t0).count() > seconds; };
+        const auto deadline = timed ? t0 + std::chrono::duration_cast<Clock::duration>(
+                                               std::chrono::duration<double>(std::min(seconds, 1e9)))
+                                    : Clock::time_point::max();
+        auto expired = [&]() { return Clock::now() > deadline; };
         std::vector<int32_t> cur, nxt;
         double eps = std::max(eps0, eps_final);
         for (;;) {
             std::fill(solo.begin(), solo.end(), 0.0);
-            cur.clear();
-            for (int64_t x = 0; x < M; ++x) {
-                if (pcell[x] < 0) {
-                    cur.push_back((int32_t)x);
-                } else if (slack[x] > eps) {
-                    const double s = true_slack(x);
-                    if (s > eps) {
-                        release(x);
-                        cur.push_back((int32_t)x);
-                    } else {
-                        slack[x] = s;
-                    }
-                }
-            }
+            reopen(eps, cur);
             if (timed && expired()) return false;
             while (!cur.empty()) {
+                // Many chains at once while there are enough of them; then one bid each on
+                // this thread for the persons that are left or that could not bid in parallel.
+                if (threads > 1 && (int64_t)cur.size() >= PAR_MIN && !bid_chains(cur, eps, timed, deadline)) return false;
                 nxt.clear();
                 for (size_t t = 0; t < cur.size(); ++t) {
                     const int32_t prev = bid(cur[t], eps);
