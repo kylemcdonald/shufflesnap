@@ -130,21 +130,14 @@ def test_exact_after_gpu():
     assert r.certified and r.cost == pytest.approx(c.cost, rel=1e-8)
 
 
-@needs_gpu
-def test_default_preset_for_an_exact_solve_on_the_gpu():
-    # the better start costs nothing there; everywhere else the default stays "balanced"
-    assert ss.assign(P, exact=True).config["preset"] == "quality"
-    assert ss.assign(P, exact=True, preset="fast").config["preset"] == "fast"
-    assert ss.assign(P).config["preset"] == "balanced"
-    assert ss.assign(P, exact=True, time_budget=10.0).config["preset"] == "balanced"  # a budget needs the CPU
-
-
-@pytest.mark.parametrize("why", ["no_package", "no_device"])
-def test_default_preset_without_a_gpu(why, request):
-    request.getfixturevalue(why)
-    for kw in (dict(), dict(exact=True), dict(exact=True, device="cpu")):
-        r = ss.assign(P, **kw)
-        assert r.config["preset"] == "balanced" and r.config["device"] == "cpu" and r.config["window"] == 8
+@pytest.mark.parametrize("device", ["cpu", "auto"])
+def test_default_preset_for_an_exact_solve(device):
+    # the exact phase gains more from the better start than the start costs
+    assert ss.assign(P, exact=True, device=device).config["preset"] == "quality"
+    assert ss.assign(P, exact=True, preset="fast", device=device).config["preset"] == "fast"
+    assert ss.assign(P, device=device).config["preset"] == "balanced"
+    r = ss.assign(P, exact=True, window=5, device=device)
+    assert r.config["preset"] == "quality" and r.config["window"] == 5
 
 
 @needs_gpu

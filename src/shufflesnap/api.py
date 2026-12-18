@@ -299,8 +299,8 @@ def assign(points, grid: Grid | None = None, *, preset: str | None = None, norma
         Bundle of ``window``/``schedule``/``ratio`` (see ``PRESETS``); explicit arguments
         override it.  All three use stride ratio sqrt 2, with 5x5 (``"fast"``), 8x8
         (``"balanced"``) and 12x12 (``"quality"``) windows.  The default is ``"balanced"``,
-        except with ``exact=True`` on a GPU, where it is ``"quality"``: the better start
-        costs milliseconds there and the exact phase is up to 2.5 times faster from it.
+        or ``"quality"`` with ``exact=True``: the exact phase is much faster from the better
+        start on strongly clustered data, which more than pays for it.
     normalize : {"bbox", "fit", "none"}
         How points are mapped into the grid frame (see :func:`normalize_points`).
     init : {"random", "bisect", "rowsort"} or array
@@ -350,7 +350,6 @@ def assign(points, grid: Grid | None = None, *, preset: str | None = None, norma
         raise ValueError(f"preset must be one of {sorted(PRESETS)}")
     time_budget = _check_budget(time_budget)
     exact_time_limit = _check_budget(exact_time_limit)
-    asked = dict(window=window, schedule=schedule, ratio=ratio)
     if normalize not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     if not isinstance(points, np.ndarray) and (hasattr(points, "__cuda_array_interface__") or getattr(points, "is_cuda", False)):
@@ -365,32 +364,26 @@ def assign(points, grid: Grid | None = None, *, preset: str | None = None, norma
         grid = Grid.for_count(N)
     if N > grid.n_cells:
         raise ValueError(f"{N} points do not fit into {grid.n_cells} cells")
-
-    def resolve(name):
-        cfg = PRESETS[name]
-        w = cfg["window"] if asked["window"] is None else int(asked["window"])
-        sch = cfg["schedule"] if asked["schedule"] is None else asked["schedule"]
-        r = cfg["ratio"] if asked["ratio"] is None else float(asked["ratio"])
-        return w, sch, r, build_schedule(grid.width, grid.height, w, sch, start_stride, rounds_per_stride,
-                                         final_rounds, r)
-
-    # Without a preset: "balanced", or "quality" if that start can come from the GPU and an exact solve follows.
-    auto = preset is None
+    if preset is None:
+        preset = "quality" if exact else "balanced"
+    cfg = PRESETS[preset]
+    window = cfg["window"] if window is None else int(window)
+    if schedule is None:
+        schedule = cfg["schedule"]
+    ratio = cfg["ratio"] if ratio is None else float(ratio)
+    stages = build_schedule(grid.width, grid.height, window, schedule, start_stride, rounds_per_stride, final_rounds,
+                            ratio)
     gpu = gpu_info = None
-    for preset in (["quality", "balanced"] if auto and exact and device != "cpu" else ["balanced"] if auto else [preset]):
-        window, schedule, ratio, stages = resolve(preset)
-        if device != "cpu":
-            why_not = _gpu.unsupported(N, window, time_budget, snapshots, solver, tol_rel, stages)
-            if why_not is None:
-                try:
-                    gpu = _gpu.load()
-                except (ImportError, RuntimeError):
-                    if device == "gpu":
-                        raise
-            elif device == "gpu":
-                raise ValueError(f"not available on the GPU: {why_not}")
-        if gpu is not None:
-            break
+    if device != "cpu":
+        why_not = _gpu.unsupported(N, window, time_budget, snapshots, solver, tol_rel, stages)
+        if why_not is None:
+            try:
+                gpu = _gpu.load()
+            except (ImportError, RuntimeError):
+                if device == "gpu":
+                    raise
+        elif device == "gpu":
+            raise ValueError(f"not available on the GPU: {why_not}")
     snaps = []
     if gpu is not None:  # the engine normalizes the points, draws the random start and sums the cost
         Pn = partial(_normalize_later, P, grid, normalize, _sample(P))
@@ -410,9 +403,6 @@ def assign(points, grid: Grid | None = None, *, preset: str | None = None, norma
                 raise
             warnings.warn(f"using the CPU: {e}", RuntimeWarning, stacklevel=2)
             gpu = None
-            if auto:
-                preset = "balanced"
-                window, schedule, ratio, stages = resolve(preset)
     if gpu is None:
         Pn = normalize_points(P, grid, normalize)
         t_norm = time.perf_counter()
