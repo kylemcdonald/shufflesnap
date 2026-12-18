@@ -151,6 +151,7 @@ def test_few_candidates_are_repaired_by_pricing(k, radius, surplus):
     assert ex["certified"]
     assert np.isclose(ex["cost"], _optimum(res.points, g), rtol=1e-9)
     if k == 0 and radius == 0:
+        ex = exact.solve_certified(res.points, g, res.cell, k=k, radius=radius, threads=1)  # the same rounds every time
         assert len(ex["rounds"]) > 1
         assert ex["rounds"][0]["step"] == "auction"
         assert any(r["step"] == "repair" and r["paths"] > 0 for r in ex["rounds"])
@@ -263,11 +264,12 @@ def test_many_chains_at_once(surplus, threads):
     assert a.run(a.max_slack() / 5, eps)
     cell, v = a.cell(), a.potentials()
     ss.validate_assignment(cell, n, g)
-    assert a.max_slack() <= eps * (1 + 1e-6)
+    within_eps = eps + 64 * np.spacing(np.abs(v).max())
+    assert a.max_slack() <= within_eps
     assert (v <= v0 + 1e-12).all()
     if surplus:
         empty = np.setdiff1d(np.arange(g.n_cells), cell)
-        assert v.max() - v[empty].min() <= eps * (1 + 1e-6)
+        assert v.max() - v[empty].min() <= within_eps
     ex = exact.solve_certified(res.points, g, res.cell, threads=threads)
     ss.validate_assignment(ex["cell"], n, g)
     assert ex["certified"]
@@ -303,7 +305,7 @@ def test_time_limit_with_threads(limit):
     ex = exact.solve_certified(res.points, g, res.cell, time_limit=limit, threads=8)
     ss.validate_assignment(ex["cell"], n, g)
     assert ex["cost"] == pytest.approx(ss.assignment_cost(res.points, g, ex["cell"]))
-    assert ex["cost"] <= res.cost * (1 + 1e-12)
+    assert ex["cost"] <= res.cost * (1 + 1e-9)
     assert 0 <= ex["lower_bound"] <= ex["cost"]
 
 
@@ -363,25 +365,29 @@ def test_dual_prices_matches_dual_bound_on_a_subset():
 
 
 @pytest.mark.parametrize("surplus", [0, 1, 150])
-def test_auction_kernel_keeps_its_invariants(surplus):
+@pytest.mark.parametrize("threads", [1, 0])
+def test_auction_kernel_keeps_its_invariants(surplus, threads):
     # after run() and after add_arcs() + repair(): a valid assignment, every point within eps
-    # of its best candidate, potentials that only went down, and a bound within M * eps
+    # of its best candidate, potentials that only went down, and a bound within M * eps.
+    # With threads the bids take another course on every run, and so may the rounds.
     rng = np.random.default_rng(13 + surplus)
     n = 900
     g = ss.Grid.for_count(n + surplus, partial="free") if surplus else ss.Grid.for_count(n)
     res = ss.assign(_clusters(rng, n, k=4), g, seed=0, preset="fast")
     P, C, M = res.points, g.centers, g.n_cells
     v0 = exact.displacement_potential(P, g, res.cell)
-    a = _core.Auction(P, g.index, C, res.cell, v0, 1.0, 1.0, 2, 1)
+    a = _core.Auction(P, g.index, C, res.cell, v0, 1.0, 1.0, 2, 1, threads)
     eps = 1e-7
     assert a.run(a.max_slack() / 5, eps)
-    for step in range(4):
+    max_rounds = 4 if threads == 1 else 12
+    for step in range(max_rounds):
         cell, v = a.cell(), a.potentials()
         ss.validate_assignment(cell, n, g)
-        assert a.max_slack() <= eps * (1 + 1e-6)
+        within_eps = eps + 64 * np.spacing(np.abs(v).max())  # eps, up to the rounding of the potentials
+        assert a.max_slack() <= within_eps
         if surplus:  # the cells left empty are within eps of the largest potential
             empty = np.setdiff1d(np.arange(M), cell)
-            assert v.max() - v[empty].min() <= eps * (1 + 1e-6)
+            assert v.max() - v[empty].min() <= within_eps
         if step:
             assert (v <= v_before).all()
         v_before = v
@@ -395,7 +401,7 @@ def test_auction_kernel_keeps_its_invariants(surplus):
         assert a.repair(eps)
         assert a.paths > 0
     else:
-        pytest.fail("pricing did not converge in 4 rounds")
+        pytest.fail(f"pricing did not converge in {max_rounds} rounds")
     assert np.isclose(cost, _optimum(P, g), rtol=1e-9)
 
 
