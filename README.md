@@ -101,7 +101,7 @@ parentheses). The full benchmark, including failures, is in the paper repository
 | BSP-OT (64 plans) | 32% | 3.7% | 8.1% | 36% | 2.9 s (0.41 s) |
 | `quality` | 0.44% | <0.001% | 0.001% | 0.020% | 6.7 s (0.53 s) |
 | RasterFairy (upstream) | 45% | 17% | 27% | 425% | 3.0 s |
-| certified exact (`shufflesnap.exact`) | 0 | 0 | 0 | 0 | median 6.7 s (2.6 s) |
+| certified exact (`shufflesnap.exact`) | 0 | 0 | 0 | 0 | median 12 s (1.3 s) |
 
 At equal time, `fast` and `balanced` are closer to the optimum than BSP-OT with 16 and 64
 plans on 8 and 9 of the 10 benchmark distributions (BSP-OT wins on a near-line and on two
@@ -147,7 +147,7 @@ Costs match the CPU's to within 0.1% on average (`balanced` and `quality`, 100,0
 not identical, because the random start is a different permutation. Windows
 of 5, 8, 12 and 16 cells are available. `time_budget`, `snapshots`, `tol_rel` and the other window
 solvers are CPU only, so they select the CPU. After a GPU solve `trace` is empty, and `res.points` is computed
-from your array when you first read it, so read it before you change that array. With `exact=True` the exact phase still runs on the CPU.
+from your array when you first read it, so read it before you change that array. With `exact=True` the exact phase still runs on the CPU, on all threads.
 The engine keeps its GPU memory for the next call; `shufflesnap_gpu.release()` frees it. Processes forked from one that has used
 the GPU run on the CPU; with the "spawn" start method they use the GPU.
 `shufflesnap_gpu.assign` is the engine itself and, on NVIDIA GPUs, takes CuPy and PyTorch arrays. See
@@ -193,35 +193,48 @@ The ShuffleSnap result is not repaired; it tells the exact solver where to look.
    of a potential. One Poisson solve integrates the ShuffleSnap displacement field into
    cell potentials that are already close to optimal.
 3. **Auction.** An ε-scaling auction on the candidate arcs, started from those
-   potentials, ends within a relative 10⁻⁹ of the optimum on those arcs.
+   potentials, ends within a relative 10⁻⁹ of the optimum on those arcs. The points bid
+   on all threads: each thread follows a chain of points that displace one another, and
+   takes a cell under that cell's lock. The points are stored along a Hilbert curve
+   through their ShuffleSnap cells, so a chain stays in a small part of memory. Both ideas
+   are how [deblais](https://github.com/keckj/deblais) runs its auctions.
 4. **Pricing.** A branch and bound over a quadtree of all cells computes the lower
-   bound and finds every arc the candidates missed. Those arcs are added, the points
-   that gain a better cell are re-placed by shortest augmenting paths, and the pass
-   repeats on the points that were touched, until the bound meets the cost.
+   bound and finds every arc the candidates missed. This runs after each of the first six
+   values of ε, while the auction can still absorb the new arcs cheaply, and again at the
+   end. There the points that gain a better cell are re-placed by shortest augmenting
+   paths, and the pass repeats on the points that were touched, until the bound meets
+   the cost.
 
-Time and peak memory of the exact phase, one instance each (i9-12900KS; the auction and
-the augmenting paths use one thread, the pricing pass 24; ShuffleSnap itself adds 0.1 s
-at 100k points, 1.4 s at 1M and 22 s at 10M):
+Time of `assign(xy, exact=True)` from the call to the certificate, and peak memory
+(i9-12900KS with 24 threads, RTX 5090; median of three instances, one at 10M):
 
-| points | uniform | Gaussian mixture | peak memory |
-|---|---|---|---|
-| 100k | 0.6 s | 1.9 s | 0.1 GB |
-| 1M | 18 s | 60 s | 0.3–0.5 GB |
-| 4M | 115 s | 822 s | 1.4–1.8 GB |
-| 10M | 344 s | stopped after 57 min | 3.4 GB |
+| points | uniform | Gaussian mixture | uniform, no GPU | mixture, no GPU | peak memory |
+|---|---|---|---|---|---|
+| 100k | 0.2 s | 0.65 s | 0.44 s | 1.3 s | 0.1–0.3 GB |
+| 1M | 2.0 s | 27 s | 4.9 s | 38 s | 0.5–0.7 GB |
+| 10M | 40 s | — | 82 s | — | 4–5 GB |
 
-The exact phase is faster from a more converged start when the data is clustered: 4M
-mixture points take 423 s after `preset="quality"` instead of 822 s, and 1M take 45 s
-instead of 60 s (193 s after `fast`). On uniform data the preset makes no difference.
+With `exact=True` the start is the `quality` preset unless you pass another. On most
+data `balanced` would be a little faster overall (0.3 s instead of 0.44 s for 100k uniform
+points without a GPU), but a few strongly clustered inputs take the exact phase far
+longer from the rougher start: 16 s instead of 1.3 s for 100k points on 16 sites, and
+112 s instead of 39 s for one of the 1M mixtures. On a single core the start is most of
+the time, and `preset="balanced"` halves the total on typical data (median 6.5 s instead
+of 12 s at 100k points).
+
+With more than one thread the bids of different threads interleave differently on every
+run, so two runs can return different assignments. Each is certified, and their costs
+differ by less than the certified gap, 10⁻⁹ of the cost. `threads=1` returns the same
+assignment every time.
 
 On the ten benchmark distributions at 100k points (three instances each) the median is
-1.9 s; the slowest are heavy tails (8 s), two clusters with 90/10 mass (13 s) and 16
-sites of identical points (32 s). With the ShuffleSnap start included and everything on
-one core, as in the benchmark table above, the median is 6.7 s (2.3 to 49 s): on half of
-the distributions less than twice the time of the default preset alone. Every one of the 276 optima stored for the paper,
-which were computed with the previous OR-Tools solver, is reproduced to within 3 × 10⁻¹⁰
-of its cost. `exact_time_limit=` returns the last complete assignment with a valid
-lower bound, usually with `certified=False`. The same solve is available directly:
+1.3 s without a GPU and 0.7 s with one; the slowest are heavy tails (2.8 s) and a near-line
+(2.4 s). Inputs with many identical points are the hard case: 16 sites take 1.3 s at 100k
+points but are not certified within ten minutes at 1M. Every one of the 276 optima stored
+for the paper, which were computed with an earlier solver built on OR-Tools, is reproduced
+to within 4 × 10⁻¹⁰ of its cost. `exact_time_limit=` returns the last complete assignment
+with a valid lower bound, usually with `certified=False`. The same solve is available
+directly:
 
 ```python
 from shufflesnap import exact

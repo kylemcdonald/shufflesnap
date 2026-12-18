@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+- The exact phase (`assign(exact=True)`, `exact.solve_certified`) uses all threads. On 24 threads, 100k uniform
+  points take 0.44 s instead of 0.68 s, 1M take 4.9 s instead of 19 s and 10M take 82 s instead of 415 s; with the
+  start from a GPU, 0.2 s, 2.0 s and 40 s. A Gaussian mixture with 1M points takes 38 s instead of 81 s (27 s with a
+  GPU). These are times for the whole call. What changed:
+  - the points bid at the same time. Each thread follows a chain of points that displace one another and takes a
+    cell under that cell's lock, the design of the auctions in [deblais](https://github.com/keckj/deblais). Surplus
+    cells are still handled on one thread;
+  - the points are stored along a Hilbert curve through their starting cells (`reorder=False` turns it off), which
+    alone halves the time of the auction on uniform data;
+  - a pricing pass follows each of the first six values of eps (`early_phases`), not only the last. Arcs that the
+    candidates miss are cheap to absorb while eps is coarse and expensive at the end: a meander with 1M points
+    takes 12 s instead of 46 s (start from a GPU).
+- With more than one thread the exact phase does not return the same assignment on every run, because the bids of
+  different threads interleave differently. Every run is certified to the same tolerance, so the costs differ by
+  less than 1e-9 of the cost. `threads=1` gives the same assignment every time.
+- `assign(exact=True)` starts from `preset="quality"` unless a preset is passed (it was `"balanced"`). The exact
+  phase is much faster from the better start on strongly clustered data. On one core, where the start is most of
+  the time, `preset="balanced"` is about twice as fast on typical data.
+- `solve_certified` returns a new key `early` (one entry per pricing pass between the first phases), also in
+  `Result.config["exact_info"]`.
+- On one thread and from the same start, the exact phase takes about as long as before on most data; it is 4 times
+  faster on two clusters with 90/10 mass and twice as slow on heavy tails.
+
 ## 0.6.0 (2026-12-15)
 
 - `assign` solves on an NVIDIA or Apple silicon GPU if the GPU extra is installed: a million points take 8 ms on an
